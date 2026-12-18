@@ -357,8 +357,8 @@ def test_defaults_include_past_and_exclude_future(monkeypatch, tmp_path, capsys)
     (like the Dec 25 one that used to pollute the totals) never show up."""
     rc, out, _ = _run(monkeypatch, tmp_path, capsys, ["--contains", "[TB]"])
     assert rc == 0
-    assert "[TB] past" in out
-    assert "[TB] today" in out
+    assert "Matched events: 2" in out  # past + today, not future
+    assert "2026-W25" in out  # the past event's week is in the totals
     assert "[TB] future" not in out
     assert "up to 2026-12-18" in out
 
@@ -368,8 +368,8 @@ def test_since_period_keeps_past_and_drops_future(monkeypatch, tmp_path, capsys)
         monkeypatch, tmp_path, capsys, ["--contains", "[TB]", "--since", "1y"]
     )
     assert rc == 0
-    assert "[TB] past" in out
-    assert "[TB] today" in out
+    assert "Matched events: 2" in out
+    assert "2026-W25" in out
     assert "[TB] future" not in out
     assert "since 2025-12-18" in out
 
@@ -379,7 +379,8 @@ def test_until_can_extend_into_the_future(monkeypatch, tmp_path, capsys):
         monkeypatch, tmp_path, capsys, ["--contains", "[TB]", "--until", "2027-12-31"]
     )
     assert rc == 0
-    assert "[TB] future" in out
+    assert "Matched events: 3" in out
+    assert "2027-W22" in out  # the future event's week is now in the totals
 
 
 def test_hourly_rate_formats_total(monkeypatch, tmp_path, capsys):
@@ -423,3 +424,24 @@ def test_missing_file_exits_with_error(monkeypatch, tmp_path, capsys):
     rc = mod.main()
     assert rc == 2
     assert "not found" in capsys.readouterr().err
+
+
+# --- Cycle 6: --list flag (event list is opt-in) ------------------------------
+
+
+def test_event_list_hidden_by_default(monkeypatch, tmp_path, capsys):
+    rc, out, _ = _run(monkeypatch, tmp_path, capsys, ["--contains", "[TB]"])
+    assert rc == 0
+    assert "Matched events: 2" in out  # the count still shows
+    assert "(chronological)" not in out
+    assert "[TB] past |" not in out
+
+
+def test_list_flag_shows_event_list(monkeypatch, tmp_path, capsys):
+    rc, out, _ = _run(
+        monkeypatch, tmp_path, capsys, ["--contains", "[TB]", "--list"]
+    )
+    assert rc == 0
+    assert "Matched events (chronological):" in out
+    assert "[TB] past |" in out
+    assert "[TB] today |" in out

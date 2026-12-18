@@ -33,6 +33,7 @@ uv run ics_event_time_sum.py --file ./src/calendar.ics --contains "[TB]" --until
 | `--hourly-rate` | Hourly rate in CHF for the money lines (default: 40). |
 | `--since` | Only keep events on/after this date. `YYYY-MM-DD` or a period: `30d`, `2w`, `1y`. Default: all past events. |
 | `--until` | Only keep events on/before this date, same formats. Default: **today** — future events are excluded. |
+| `--list` | Print the matched events (chronological) after the totals. Hidden by default. |
 
 ## Semantics
 

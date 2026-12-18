@@ -220,6 +220,11 @@ def main() -> int:
         help="Only keep events on/before this date: YYYY-MM-DD or a period "
         "(default: today, so future events are excluded).",
     )
+    parser.add_argument(
+        "--list",
+        action="store_true",
+        help="Print the list of matched events (chronological) after the totals.",
+    )
     args = parser.parse_args()
 
     today = date.today()
@@ -282,12 +287,13 @@ def main() -> int:
         print(f"- {year}: {format_timedelta(yearly[year])}")
         print(format_chf_subline(yearly[year], args.hourly_rate))
 
-    print("Matched events (chronological):")
-    for event in matches:
-        print(
-            f"- {event.summary} | {event.start.isoformat()} -> {event.end.isoformat()} "
-            f"({format_timedelta(event.duration)})"
-        )
+    if args.list:
+        print("Matched events (chronological):")
+        for event in matches:
+            print(
+                f"- {event.summary} | {event.start.isoformat()} -> {event.end.isoformat()} "
+                f"({format_timedelta(event.duration)})"
+            )
     return 0
 
 
