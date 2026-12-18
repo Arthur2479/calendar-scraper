@@ -1,19 +1,33 @@
 #!/usr/bin/env python3
 """
 Filter events from an .ics calendar file by summary text and sum duration.
-"""
 
-# python3 ics_event_time_sum.py --file ./src/calendar.ics --contains "work"
-# python3 ics_event_time_sum.py --file ./src/calendar.ics --contains "work" --hourly-rate 55
+Recurrences (RRULE/EXDATE/RDATE/overrides) are expanded, TZID-aware, and
+optionally restricted to a date window via --since/--until.
+
+Usage:
+    uv run ics_event_time_sum.py --file ./src/calendar.ics --contains "[TB]"
+    uv run ics_event_time_sum.py --file ./src/calendar.ics --contains "[TB]" --hourly-rate 55
+    uv run ics_event_time_sum.py --file ./src/calendar.ics --contains "[TB]" --since 1y
+"""
 
 from __future__ import annotations
 
 import argparse
+import re
+import sys
 from collections import defaultdict
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from typing import Iterable
+
+from icalendar import Calendar
+import recurring_ical_events
+
+# Recurring events are expanded over a window slightly wider than [since, until]
+# so timezone offsets and multi-day events cannot fall outside the expansion.
+EXPANSION_BUFFER_DAYS = 2
 
 
 @dataclass
@@ -27,85 +41,117 @@ class CalendarEvent:
         return self.end - self.start
 
 
-def unfold_ics_lines(text: str) -> list[str]:
+def _normalize_datetime(value) -> datetime | None:
+    """Convert an icalendar DTSTART/DTEND value to a tz-aware datetime.
+
+    date-only (VALUE=DATE) becomes midnight UTC; floating times (no TZID,
+    no Z) are treated as UTC; tz-aware values are kept as-is.
     """
-    Unfold folded iCalendar lines.
-    Continuation lines start with a space or tab.
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            return value.replace(tzinfo=timezone.utc)
+        return value
+    if isinstance(value, date):
+        return datetime(value.year, value.month, value.day, tzinfo=timezone.utc)
+    return None
+
+
+def load_events(
+    ics_text: str, since: date | None, until: date
+) -> tuple[list[CalendarEvent], int]:
+    """Parse an .ics document into normalized, tz-aware events.
+
+    Recurring events are expanded into individual occurrences, honoring
+    RRULE, EXDATE, RDATE and RECURRENCE-ID overrides. Returns
+    (events, raw_vevent_count). Events whose start date falls outside
+    [since, until] (both inclusive; since=None means unbounded) are
+    excluded, as are CANCELLED ones.
     """
-    unfolded: list[str] = []
-    for raw_line in text.splitlines():
-        if not unfolded:
-            unfolded.append(raw_line)
-            continue
-        if raw_line.startswith((" ", "\t")):
-            unfolded[-1] += raw_line[1:]
-        else:
-            unfolded.append(raw_line)
-    return unfolded
+    cal = Calendar.from_ical(ics_text)
+    vevents = list(cal.walk("VEVENT"))
+    if not vevents:
+        return [], 0
 
+    window_end = datetime.combine(
+        until + timedelta(days=EXPANSION_BUFFER_DAYS), time.min, tzinfo=timezone.utc
+    )
+    if since is not None:
+        window_start = datetime.combine(
+            since - timedelta(days=EXPANSION_BUFFER_DAYS), time.min, tzinfo=timezone.utc
+        )
+    else:
+        starts = []
+        for comp in vevents:
+            dtstart = comp.get("DTSTART")
+            if dtstart is None:
+                continue
+            normalized = _normalize_datetime(dtstart.dt)
+            if normalized is not None:
+                starts.append(normalized)
+        if not starts:
+            return [], len(vevents)
+        window_start = min(starts) - timedelta(days=EXPANSION_BUFFER_DAYS)
 
-def parse_dt(value: str) -> datetime:
-    # Date-only value: YYYYMMDD (treated as midnight UTC).
-    if len(value) == 8 and value.isdigit():
-        dt = datetime.strptime(value, "%Y%m%d")
-        return dt.replace(tzinfo=timezone.utc)
-
-    # UTC datetime: YYYYMMDDTHHMMSSZ
-    if value.endswith("Z"):
-        dt = datetime.strptime(value, "%Y%m%dT%H%M%SZ")
-        return dt.replace(tzinfo=timezone.utc)
-
-    # Floating/local datetime without timezone.
-    if "T" in value and len(value) == 15:
-        dt = datetime.strptime(value, "%Y%m%dT%H%M%S")
-        return dt.replace(tzinfo=timezone.utc)
-
-    raise ValueError(f"Unsupported datetime format in .ics: {value}")
-
-
-def parse_events(lines: Iterable[str]) -> list[CalendarEvent]:
     events: list[CalendarEvent] = []
-    in_event = False
-    current: dict[str, str] = {}
-
-    for line in lines:
-        if line == "BEGIN:VEVENT":
-            in_event = True
-            current = {}
+    expanded = recurring_ical_events.of(cal).between(window_start, window_end)
+    for comp in expanded:
+        if str(comp.get("STATUS") or "").upper() == "CANCELLED":
             continue
-        if line == "END:VEVENT":
-            in_event = False
-            summary = current.get("SUMMARY", "(no summary)")
-            start_raw = current.get("DTSTART")
-            end_raw = current.get("DTEND")
-
-            if start_raw and end_raw:
-                try:
-                    start = parse_dt(start_raw)
-                    end = parse_dt(end_raw)
-                    if end >= start:
-                        events.append(CalendarEvent(summary=summary, start=start, end=end))
-                except ValueError:
-                    # Skip unsupported date formats for now.
-                    pass
-            current = {}
+        dtstart = comp.get("DTSTART")
+        dtend = comp.get("DTEND")
+        if dtstart is None or dtend is None:
             continue
-
-        if not in_event or ":" not in line:
+        start = _normalize_datetime(dtstart.dt)
+        end = _normalize_datetime(dtend.dt)
+        # end <= start: skips malformed events (the expansion synthesizes
+        # DTEND == DTSTART when no DTEND is present) and zero-length ones.
+        if start is None or end is None or end <= start:
             continue
+        if since is not None and start.date() < since:
+            continue
+        if start.date() > until:
+            continue
+        summary = comp.get("SUMMARY") or "(no summary)"
+        events.append(CalendarEvent(summary=str(summary), start=start, end=end))
+    return events, len(vevents)
 
-        key_with_params, value = line.split(":", 1)
-        key = key_with_params.split(";", 1)[0].upper()
-        if key in {"SUMMARY", "DTSTART", "DTEND"}:
-            current[key] = value.strip()
 
-    return events
+_RELATIVE_PERIOD_RE = re.compile(r"^(\d+)([dwy])$")
+_UNIT_DAYS = {"d": 1, "w": 7}
+
+
+def parse_date_arg(value: str, today: date) -> date:
+    """Parse a --since/--until argument.
+
+    Accepts an ISO date ('YYYY-MM-DD') or a relative period ('30d', '2w',
+    '1y') resolved against *today*. Raises ValueError on anything else.
+    """
+    value = value.strip()
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+        return date.fromisoformat(value)
+    match = _RELATIVE_PERIOD_RE.fullmatch(value)
+    if match:
+        amount, unit = int(match.group(1)), match.group(2)
+        if amount < 1:
+            raise ValueError(f"Invalid period: {value!r} (amount must be >= 1)")
+        if unit == "y":
+            try:
+                return today.replace(year=today.year - amount)
+            except ValueError:
+                # e.g. one year before Feb 29 -> Feb 28
+                return today.replace(year=today.year - amount, day=28)
+        return today - timedelta(days=amount * _UNIT_DAYS[unit])
+    raise ValueError(
+        f"Invalid date: {value!r} (use YYYY-MM-DD or a period like 30d, 2w, 1y)"
+    )
 
 
 def format_timedelta(delta: timedelta) -> str:
     seconds = int(delta.total_seconds())
     hours, rem = divmod(seconds, 3600)
     minutes, secs = divmod(rem, 60)
+    if hours == 0:
+        return f"{minutes}m {secs}s"
     return f"{hours}h {minutes}m {secs}s"
 
 
@@ -119,11 +165,27 @@ def week_label(dt: datetime) -> str:
     return f"{year}-W{week:02d}"
 
 
+def weekly_totals(events: Iterable[CalendarEvent]) -> dict[str, timedelta]:
+    """Sum durations per ISO week (labelled by the week of the event start)."""
+    totals: dict[str, timedelta] = defaultdict(timedelta)
+    for event in events:
+        totals[week_label(event.start)] += event.duration
+    return dict(totals)
+
+
+def yearly_totals(events: Iterable[CalendarEvent]) -> dict[int, timedelta]:
+    """Sum durations per ISO year (consistent with the weekly labels)."""
+    totals: dict[int, timedelta] = defaultdict(timedelta)
+    for event in events:
+        totals[event.start.isocalendar()[0]] += event.duration
+    return dict(totals)
+
+
 def iso_week_start(year: int, week: int) -> date:
     return date.fromisocalendar(year, week, 1)
 
 
-def main() -> None:
+def main() -> int:
     parser = argparse.ArgumentParser(
         description="Filter .ics events by summary and sum durations."
     )
@@ -144,63 +206,90 @@ def main() -> None:
         metavar="CHF",
         help="Hourly rate in CHF for money equivalents (default: 40).",
     )
+    parser.add_argument(
+        "--since",
+        default=None,
+        metavar="DATE",
+        help="Only keep events on/after this date: YYYY-MM-DD or a period "
+        "like 30d, 2w, 1y (default: all past events).",
+    )
+    parser.add_argument(
+        "--until",
+        default=None,
+        metavar="DATE",
+        help="Only keep events on/before this date: YYYY-MM-DD or a period "
+        "(default: today, so future events are excluded).",
+    )
     args = parser.parse_args()
 
+    today = date.today()
     ics_path = Path(args.file)
     if not ics_path.exists():
-        raise SystemExit(f"File not found: {ics_path}")
+        print(f"File not found: {ics_path}", file=sys.stderr)
+        return 2
+    try:
+        since = parse_date_arg(args.since, today) if args.since else None
+        until = parse_date_arg(args.until, today) if args.until else today
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
 
     text = ics_path.read_text(encoding="utf-8")
-    events = parse_events(unfold_ics_lines(text))
+    events, raw_count = load_events(text, since, until)
 
     needle = args.contains.lower()
-    matches = [e for e in events if needle in e.summary.lower()]
-    weekly_totals: dict[str, timedelta] = defaultdict(timedelta)
-    yearly_totals: dict[int, timedelta] = defaultdict(timedelta)
-    for event in matches:
-        weekly_totals[week_label(event.start)] += event.duration
-        yearly_totals[event.start.year] += event.duration
+    matches = sorted(
+        (e for e in events if needle in e.summary.lower()),
+        key=lambda e: e.start,
+    )
 
+    if since is not None:
+        window = f"since {since} up to {until}"
+    else:
+        window = f"all events up to {until}"
     print(f"File: {ics_path}")
-    print(f"Total events parsed: {len(events)}")
+    print(f"VEVENTs in file: {raw_count} (recurrences expanded in window)")
+    print(f"Window: {window}")
     print(f"Filter: SUMMARY contains '{args.contains}'")
     print(f"Matched events: {len(matches)}")
+
+    weekly = weekly_totals(matches)
+    yearly = yearly_totals(matches)
+    total = sum((e.duration for e in matches), timedelta())
+
+    print("Weekly totals:")
+    for label in sorted(weekly):
+        print(f"- {label}: {format_timedelta(weekly[label])}")
+
+    if matches:
+        first_week = matches[0].start.isocalendar()[:2]
+        last_week = matches[-1].start.isocalendar()[:2]
+        start_date = iso_week_start(*first_week)
+        end_date = iso_week_start(*last_week)
+        weeks_in_range = ((end_date - start_date).days // 7) + 1
+        average = total / weeks_in_range
+        print(
+            f"Average per week ({week_label(matches[0].start)} -> "
+            f"{week_label(matches[-1].start)}, {weeks_in_range} weeks): "
+            f"{format_timedelta(average)}"
+        )
+
+    print(f"Total time (all matched events): {format_timedelta(total)}")
+    print(format_chf_subline(total, args.hourly_rate))
+
+    print("Totals by year:")
+    for year in sorted(yearly):
+        print(f"- {year}: {format_timedelta(yearly[year])}")
+        print(format_chf_subline(yearly[year], args.hourly_rate))
+
+    print("Matched events (chronological):")
     for event in matches:
         print(
             f"- {event.summary} | {event.start.isoformat()} -> {event.end.isoformat()} "
             f"({format_timedelta(event.duration)})"
         )
-
-    print("Weekly totals:")
-    for label in sorted(weekly_totals):
-        print(f"- {label}: {format_timedelta(weekly_totals[label])}")
-
-    # Computes the average matched time per week since 2026-W04
-    start_week_date = iso_week_start(2026, 4)
-    matched_on_or_after_start = [e for e in matches if e.start.date() >= start_week_date]
-    if matched_on_or_after_start:
-        latest_week = max((e.start.isocalendar() for e in matched_on_or_after_start), key=lambda x: (x[0], x[1]))
-        end_week_date = iso_week_start(latest_week[0], latest_week[1])
-        weeks_in_range = ((end_week_date - start_week_date).days // 7) + 1
-        total_since_week_4 = sum((e.duration for e in matched_on_or_after_start), timedelta())
-        average_since_week_4 = total_since_week_4 / weeks_in_range
-        print(
-            f"Average per week since 2026-W04: {format_timedelta(average_since_week_4)} "
-            f"({weeks_in_range} weeks)"
-        )
-    else:
-        print("Average per week since 2026-W04: 0h 0m 0s (no matching events in range)")
-
-    total_matched = sum((e.duration for e in matches), timedelta())
-    print(f"Total time (all matched events): {format_timedelta(total_matched)}")
-    print(format_chf_subline(total_matched, args.hourly_rate))
-
-    print("Totals by year:")
-    for year in sorted(yearly_totals):
-        y_total = yearly_totals[year]
-        print(f"- {year}: {format_timedelta(y_total)}")
-        print(format_chf_subline(y_total, args.hourly_rate))
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
