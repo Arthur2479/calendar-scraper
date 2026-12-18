@@ -340,10 +340,12 @@ ICS_OK = ics(
 )
 
 
-def _run(monkeypatch, tmp_path, capsys, extra_args):
+def _run(monkeypatch, tmp_path, capsys, extra_args, ics_text=None):
     """Run main() with argv; returns (exit_code, stdout, stderr)."""
     ics_file = tmp_path / "cal.ics"
-    ics_file.write_text(ICS_OK, encoding="utf-8")
+    ics_file.write_text(
+        ics_text if ics_text is not None else ICS_OK, encoding="utf-8"
+    )
     monkeypatch.setattr(
         "sys.argv", ["ics_event_time_sum.py", "--file", str(ics_file), *extra_args]
     )
@@ -445,3 +447,80 @@ def test_list_flag_shows_event_list(monkeypatch, tmp_path, capsys):
     assert "Matched events (chronological):" in out
     assert "[TB] past |" in out
     assert "[TB] today |" in out
+
+
+# --- Cycle 7: --exclude-all-day flag (off by default) --------------------------
+
+
+def test_all_day_flag_set_for_date_only_events():
+    text = ics(
+        vevent(
+            "ad-1",
+            "DTSTART;VALUE=DATE:20261221",
+            "DTEND;VALUE=DATE:20261222",
+            summary="all-day",
+        ),
+        vevent(
+            "td-1",
+            "DTSTART:20261221T080000Z",
+            "DTEND:20261221T090000Z",
+            summary="timed",
+        ),
+    )
+    events, _ = load_events(text, None, date(2026, 12, 31))
+    by_summary = {e.summary: e for e in events}
+    assert by_summary["all-day"].all_day is True
+    assert by_summary["timed"].all_day is False
+
+
+def test_all_day_recurring_occurrences_are_flagged():
+    text = ics(
+        vevent(
+            "ad-r",
+            "DTSTART;VALUE=DATE:20261201",
+            "DTEND;VALUE=DATE:20261202",
+            "RRULE:FREQ=DAILY;COUNT=3",
+            summary="holiday",
+        )
+    )
+    events, _ = load_events(text, None, date(2026, 12, 31))
+    assert len(events) == 3
+    assert all(e.all_day for e in events)
+
+
+ICS_WITH_ALLDAY = ics(
+    vevent(
+        "ad-1",
+        "DTSTART;VALUE=DATE:20261217",
+        "DTEND;VALUE=DATE:20261218",
+        summary="[TB] vacation",
+    ),
+    vevent(
+        "td-1",
+        "DTSTART;TZID=Europe/Zurich:20261218T090000",
+        "DTEND;TZID=Europe/Zurich:20261218T100000",
+        summary="[TB] work",
+    ),
+)
+
+
+def test_all_day_events_counted_by_default(monkeypatch, tmp_path, capsys):
+    rc, out, _ = _run(
+        monkeypatch, tmp_path, capsys, ["--contains", "[TB]"], ics_text=ICS_WITH_ALLDAY
+    )
+    assert rc == 0
+    assert "Matched events: 2" in out
+    assert "25h 0m 0s" in out  # 24h all-day + 1h timed
+
+
+def test_exclude_all_day_flag_skips_them(monkeypatch, tmp_path, capsys):
+    rc, out, _ = _run(
+        monkeypatch,
+        tmp_path,
+        capsys,
+        ["--contains", "[TB]", "--exclude-all-day"],
+        ics_text=ICS_WITH_ALLDAY,
+    )
+    assert rc == 0
+    assert "Matched events: 1" in out
+    assert "1h 0m 0s" in out

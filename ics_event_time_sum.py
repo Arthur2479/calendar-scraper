@@ -35,6 +35,7 @@ class CalendarEvent:
     summary: str
     start: datetime
     end: datetime
+    all_day: bool = False
 
     @property
     def duration(self) -> timedelta:
@@ -101,6 +102,9 @@ def load_events(
         dtend = comp.get("DTEND")
         if dtstart is None or dtend is None:
             continue
+        # Date-only DTSTART (VALUE=DATE) means an all-day event; a datetime
+        # is a subclass of date, so both checks are needed.
+        all_day = isinstance(dtstart.dt, date) and not isinstance(dtstart.dt, datetime)
         start = _normalize_datetime(dtstart.dt)
         end = _normalize_datetime(dtend.dt)
         # end <= start: skips malformed events (the expansion synthesizes
@@ -112,7 +116,9 @@ def load_events(
         if start.date() > until:
             continue
         summary = comp.get("SUMMARY") or "(no summary)"
-        events.append(CalendarEvent(summary=str(summary), start=start, end=end))
+        events.append(
+            CalendarEvent(summary=str(summary), start=start, end=end, all_day=all_day)
+        )
     return events, len(vevents)
 
 
@@ -225,6 +231,11 @@ def main() -> int:
         action="store_true",
         help="Print the list of matched events (chronological) after the totals.",
     )
+    parser.add_argument(
+        "--exclude-all-day",
+        action="store_true",
+        help="Do not count all-day events (VALUE=DATE). Counted by default.",
+    )
     args = parser.parse_args()
 
     today = date.today()
@@ -241,6 +252,8 @@ def main() -> int:
 
     text = ics_path.read_text(encoding="utf-8")
     events, raw_count = load_events(text, since, until)
+    if args.exclude_all_day:
+        events = [e for e in events if not e.all_day]
 
     needle = args.contains.lower()
     matches = sorted(
